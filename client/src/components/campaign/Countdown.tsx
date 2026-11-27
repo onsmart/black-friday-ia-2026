@@ -62,7 +62,7 @@ export function Countdown() {
         : "Abertura em";
   const helper =
     phase === "live"
-      ? "tempo restante até 17h de Brasília"
+      ? "tempo restante até 30/11, às 17h de Brasília"
       : phase === "ended"
         ? "Acompanhe os próximos movimentos da Onsmart.AI"
         : "27 de novembro de 2026 • 08h de Brasília";

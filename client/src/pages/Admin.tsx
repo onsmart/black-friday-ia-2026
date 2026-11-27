@@ -1,5 +1,4 @@
-import { useAuth } from "@/hooks/useAuth";
-import { supabase } from "@/lib/supabase";
+import { useAdminKey } from "@/hooks/useAdminKey";
 import { trpc } from "@/lib/trpc";
 import {
   ArrowLeft,
@@ -107,11 +106,10 @@ function AccessGate({
 }: {
   authenticated: boolean;
   configured: boolean;
-  onLogin: (email: string, password: string) => Promise<void>;
+  onLogin: (password: string) => Promise<void>;
   onLogout: () => void;
   loginError: string | null;
 }) {
-  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   return (
@@ -125,8 +123,8 @@ function AccessGate({
         <h1>{authenticated ? "Acesso restrito" : "Área administrativa"}</h1>
         <p className="admin-gate__copy">
           {authenticated
-            ? "Esta conta não tem permissão para consultar os contatos da campanha."
-            : "Entre com o e-mail e a senha da conta autorizada para acompanhar os contatos da campanha."}
+            ? "Senha incorreta. Saia e tente novamente com a senha do painel."
+            : "Informe a senha do painel para acompanhar os contatos da campanha."}
         </p>
         {!authenticated && configured && (
           <form
@@ -135,7 +133,7 @@ function AccessGate({
               event.preventDefault();
               setSubmitting(true);
               try {
-                await onLogin(email, password);
+                await onLogin(password);
                 setPassword("");
               } finally {
                 setSubmitting(false);
@@ -143,20 +141,11 @@ function AccessGate({
             }}
           >
             <label>
-              E-mail
-              <input
-                type="email"
-                autoComplete="username"
-                required
-                value={email}
-                onChange={event => setEmail(event.target.value)}
-              />
-            </label>
-            <label>
               Senha
               <input
                 type="password"
                 autoComplete="current-password"
+                autoFocus
                 required
                 value={password}
                 onChange={event => setPassword(event.target.value)}
@@ -184,7 +173,7 @@ function AccessGate({
         )}
         {!configured && (
           <p className="admin-alert admin-alert--error">
-            O login do painel ainda não foi configurado neste ambiente.
+            O acesso ao painel ainda não foi configurado neste ambiente.
           </p>
         )}
         {loginError && (
@@ -198,17 +187,17 @@ function AccessGate({
   );
 }
 export default function Admin() {
-  const { user, loading: authLoading, signIn, logout } = useAuth();
+  const { key: adminKey, signIn, logout } = useAdminKey();
+  const authLoading = false;
   const utils = trpc.useUtils();
   const accessQuery = trpc.leads.access.useQuery(undefined, {
     retry: false,
     refetchOnWindowFocus: false,
     enabled: !authLoading,
   });
-  const userId = user?.id ?? null;
   useEffect(() => {
     void utils.leads.invalidate();
-  }, [userId, utils]);
+  }, [adminKey, utils]);
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [challenge, setChallenge] = useState<LeadChallenge | "all">("all");
@@ -231,7 +220,7 @@ export default function Admin() {
 
   const authorized = accessQuery.data?.authorized === true;
   const isCheckingAccess =
-    authLoading || (accessQuery.isLoading && Boolean(user));
+    authLoading || (accessQuery.isLoading && Boolean(adminKey));
   const listInput = useMemo(
     () => ({
       search: search || undefined,
@@ -258,13 +247,9 @@ export default function Admin() {
     retry: false,
   });
 
-  const handleLogin = async (email: string, password: string) => {
+  const handleLogin = async (password: string) => {
     setLoginError(null);
-    try {
-      await signIn(email, password);
-    } catch {
-      setLoginError("E-mail ou senha incorretos. Confira e tente novamente.");
-    }
+    signIn(password);
   };
   const handleExport = async () => {
     setExportError(null);
@@ -306,8 +291,8 @@ export default function Admin() {
       <>
         <AdminMeta />
         <AccessGate
-          authenticated={Boolean(user)}
-          configured={Boolean(supabase)}
+          authenticated={Boolean(adminKey) && accessQuery.data?.authenticated === true}
+          configured={true}
           onLogin={handleLogin}
           onLogout={handleLogout}
           loginError={

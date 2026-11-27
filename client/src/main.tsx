@@ -1,5 +1,5 @@
 import { trpc } from "@/lib/trpc";
-import { supabase } from "@/lib/supabase";
+import { getAdminKey } from "@/hooks/useAdminKey";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { httpBatchLink } from "@trpc/client";
 import { createRoot } from "react-dom/client";
@@ -14,12 +14,10 @@ const trpcClient = trpc.createClient({
     httpBatchLink({
       url: "/api/trpc",
       transformer: superjson,
-      // Envia o token da sessão do Supabase (quando existir) para o painel.
-      async headers() {
-        if (!supabase) return {};
-        const { data } = await supabase.auth.getSession();
-        const token = data.session?.access_token;
-        return token ? { Authorization: `Bearer ${token}` } : {};
+      // Envia a senha do painel (quando informada) só para as rotas da própria API.
+      headers() {
+        const key = getAdminKey();
+        return key ? { "x-admin-key": key } : {};
       },
     }),
   ],

@@ -19,13 +19,13 @@ export const appRouter = router({
     interest: publicProcedure
       .input(leadInterestInputSchema)
       .mutation(({ ctx, input }) => recordLeadInterest(ctx, input)),
-    access: publicProcedure.query(({ ctx }) => getLeadAccess(ctx.user)),
+    access: publicProcedure.query(({ ctx }) => getLeadAccess(ctx)),
     list: publicProcedure
       .input(leadListInputSchema)
-      .query(({ ctx, input }) => listLeads(ctx.user, input)),
+      .query(({ ctx, input }) => listLeads(ctx, input)),
     export: publicProcedure
       .input(leadExportInputSchema)
-      .query(({ ctx, input }) => exportLeads(ctx.user, input)),
+      .query(({ ctx, input }) => exportLeads(ctx, input)),
   }),
 });
 

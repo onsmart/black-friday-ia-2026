@@ -1,42 +1,29 @@
-import { getSupabaseAdmin } from "./supabase.js";
-
-export type AuthUser = {
-  id: string;
-  email: string | null;
-  emailConfirmed: boolean;
-};
+import { createHash, timingSafeEqual } from "node:crypto";
 
 export type TrpcContext = {
   req: Request;
-  user: AuthUser | null;
+  /** true quando a requisição traz a senha correta do painel. */
+  isAdmin: boolean;
+  /** true quando alguma senha foi enviada (correta ou não). */
+  triedAdmin: boolean;
 };
 
-function bearerToken(req: Request): string | null {
-  const header = req.headers.get("authorization") ?? "";
-  const match = /^Bearer\s+(.+)$/i.exec(header);
-  return match?.[1]?.trim() || null;
+function digest(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
 }
 
-/**
- * Valida o JWT do Supabase Auth enviado pelo painel. A validação é feita pelo
- * próprio Supabase (auth.getUser), nunca confiando em dados vindos do navegador.
- */
+/** Compara a senha enviada com LEADS_ADMIN_PASSWORD em tempo constante. */
+export function isValidAdminKey(provided: string | null | undefined): boolean {
+  const expected = process.env.LEADS_ADMIN_PASSWORD?.trim();
+  if (!expected || !provided) return false;
+  return timingSafeEqual(digest(provided.trim()), digest(expected));
+}
+
 export async function createContext(req: Request): Promise<TrpcContext> {
-  const token = bearerToken(req);
-  const admin = getSupabaseAdmin();
-  if (!token || !admin) return { req, user: null };
-  try {
-    const { data, error } = await admin.auth.getUser(token);
-    if (error || !data.user) return { req, user: null };
-    return {
-      req,
-      user: {
-        id: data.user.id,
-        email: data.user.email ?? null,
-        emailConfirmed: Boolean(data.user.email_confirmed_at),
-      },
-    };
-  } catch {
-    return { req, user: null };
-  }
+  const provided = req.headers.get("x-admin-key");
+  return {
+    req,
+    isAdmin: isValidAdminKey(provided),
+    triedAdmin: Boolean(provided?.trim()),
+  };
 }

@@ -5,7 +5,7 @@ export const CAMPAIGN = {
   discount:
     "Até 75% de desconto em capacitação, mentoria e plataforma de IA para a sua empresa.",
   startsAt: "2026-11-27T08:00:00-03:00",
-  endsAt: "2026-11-27T17:00:00-03:00",
+  endsAt: "2026-11-30T17:00:00-03:00",
   warmup: "09 a 26 de novembro de 2026",
   timezone: "Horário de Brasília",
   communityUrl: "https://chat.whatsapp.com/Fbtxj8pSOa74rTPJlRAbEU",
@@ -168,7 +168,7 @@ export const FAQS: Array<{ question: string; answer: string }> = [
   {
     question: "Quando acontece a Black Friday da IA 2026?",
     answer:
-      "O esquenta acontece entre 09 e 26 de novembro de 2026. A janela principal será em 27 de novembro de 2026, com condições Black Friday e negociação comercial concentradas entre 08h e 17h, no horário de Brasília.",
+      "O esquenta acontece entre 09 e 26 de novembro de 2026. A campanha principal começa em 27 de novembro de 2026, às 08h, e vai até 30 de novembro de 2026, às 17h, no horário de Brasília.",
   },
   {
     question: "Para quem é a Imersão em IA?",
@@ -203,7 +203,7 @@ export const FAQS: Array<{ question: string; answer: string }> = [
   {
     question: "Quando as ofertas serão liberadas?",
     answer:
-      "A janela principal da Black Friday da IA acontece em 27 de novembro de 2026. A negociação comercial será concentrada no período das 08h às 17h, conforme o calendário oficial da campanha.",
+      "As condições da Black Friday da IA são liberadas em 27 de novembro de 2026, às 08h, e ficam válidas até 30 de novembro de 2026, às 17h (horário de Brasília), conforme o calendário oficial da campanha.",
   },
   {
     question: "Como saber qual solução é ideal para minha empresa?",

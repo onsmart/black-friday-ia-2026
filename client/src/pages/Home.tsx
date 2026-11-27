@@ -588,7 +588,7 @@ export default function Home() {
             <h2>Entre para a comunidade exclusiva da Black Friday da IA.</h2>
             <p>
               Acompanhe o esquenta da campanha e receba as informações e
-              condições do dia 27 de novembro em primeira mão.
+              condições da campanha, válidas de 27 a 30 de novembro, em primeira mão.
             </p>
             <div className="campaign-community__benefits">
               {communityBenefits.map(benefit => (
@@ -685,12 +685,12 @@ export default function Home() {
             O PRÓXIMO PASSO COMEÇA AGORA
           </SectionKicker>
           <h2>
-            Não espere 27 de novembro para descobrir o que sua empresa realmente
+            Não espere até 30 de novembro para descobrir o que sua empresa realmente
             precisa fazer com IA.
           </h2>
           <p>
             Entre para a comunidade da Black Friday da IA, acompanhe o esquenta
-            e chegue ao dia 27 entendendo melhor qual caminho pode fazer sentido
+            e aproveite as condições, válidas até 30 de novembro, entendendo qual caminho faz sentido
             para sua organização.
           </p>
           <a
@@ -712,7 +712,7 @@ export default function Home() {
             loading="lazy"
           />
         </span>
-        <span>Black Friday da IA 2026 • 27/11 • 08h–17h Brasília</span>
+        <span>Black Friday da IA 2026 • 27/11 (08h) a 30/11 (17h) • Brasília</span>
         <a href="#inicio">Voltar ao topo ↑</a>
       </footer>
       <a className="campaign-mobile-cta" href="#comunidade-formulario">

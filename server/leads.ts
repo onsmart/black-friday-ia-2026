@@ -1,23 +1,15 @@
 import { createHash } from "node:crypto";
-import type { SupabaseClient } from "@supabase/supabase-js";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { LEAD_CHALLENGES, type LeadChallenge } from "../shared/leads.js";
-import type { AuthUser, TrpcContext } from "./context.js";
-import { getSupabaseAdmin } from "./supabase.js";
-
+import type { TrpcContext } from "./context.js";
+import { getLeadStore, type LeadStore, type StoredLead } from "./store.js";
 export type { LeadChallenge };
-
 export const LEADS_REDIRECT_URL =
   "https://chat.whatsapp.com/Fbtxj8pSOa74rTPJlRAbEU";
 export const LEADS_CONSENT_VERSION = "black-friday-ia-2026-v1";
 export const LEADS_EXPORT_FILENAME = "black-friday-ia-2026-leads.csv";
 export const LEADS_EXPORT_MAX_ROWS = 10_000;
-
-const LEADS_TABLE = "bfia_leads";
-const INTERESTS_TABLE = "bfia_lead_interests";
-const PAGE_CHUNK = 1000; // limite padrão de linhas por requisição do Supabase (PostgREST)
-
 const BRAZIL_TIME_ZONE = "America/Sao_Paulo";
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const SUBMIT_RATE_LIMIT = 8;
@@ -87,81 +79,47 @@ export const leadInterestInputSchema = z.object({
 function badRequest(message: string): TRPCError {
   return new TRPCError({ code: "BAD_REQUEST", message });
 }
-
-type DbError = { code?: string; message?: string; hint?: string | null } | null;
-
 // Registra no log da função (Vercel > Logs) o motivo da falha, sem dados do lead.
-function persistenceFailure(where = "db", error?: DbError): TRPCError {
+function persistenceFailure(where: string, cause?: unknown): TRPCError {
   console.error(
     `[leads] falha em ${where}:`,
-    error ? `${error.code ?? ""} ${error.message ?? ""} ${error.hint ?? ""}`.trim() : "sem detalhe"
+    cause instanceof Error ? `${cause.name} ${cause.message}` : String(cause ?? "sem detalhe")
   );
   return new TRPCError({
     code: "INTERNAL_SERVER_ERROR",
     message: "Não foi possível salvar ou consultar os leads agora.",
   });
 }
-
-function requireDatabase(): SupabaseClient {
-  const db = getSupabaseAdmin();
-  if (!db)
-    throw persistenceFailure("config", {
-      message: "SUPABASE_URL ou SUPABASE_SECRET_KEY ausente",
-    });
-  return db;
+function requireStore(): LeadStore {
+  const store = getLeadStore();
+  if (!store) throw persistenceFailure("config", "BLOB_READ_WRITE_TOKEN ausente");
+  return store;
 }
-
+async function attempt<T>(where: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (cause) {
+    if (cause instanceof TRPCError) throw cause;
+    throw persistenceFailure(where, cause);
+  }
+}
 // ---------------------------------------------------------------------------
-// Autorização do painel: somente o(s) UUID(s) do Supabase Auth listados em
-// LEADS_ADMIN_USER_ID. Se LEADS_ADMIN_EMAIL também estiver definido, o e-mail da
-// sessão precisa coincidir. Variáveis vazias negam todo o acesso administrativo.
+// Autorização do painel: senha única definida em LEADS_ADMIN_PASSWORD (Vercel).
+// Sem a variável, todo acesso administrativo é negado.
 // ---------------------------------------------------------------------------
-function envList(name: string): Set<string> {
-  return new Set(
-    (process.env[name] ?? "")
-      .split(",")
-      .map(value => value.trim().toLowerCase())
-      .filter(Boolean)
-  );
+type AdminCtx = Pick<TrpcContext, "isAdmin" | "triedAdmin">;
+export function requireLeadOwner(ctx: AdminCtx): void {
+  if (ctx.isAdmin) return;
+  throw new TRPCError({
+    code: ctx.triedAdmin ? "FORBIDDEN" : "UNAUTHORIZED",
+    message: ctx.triedAdmin
+      ? "Senha incorreta."
+      : "Informe a senha para acessar o painel.",
+  });
 }
-
-export function isLeadOwner(
-  user: Pick<AuthUser, "id" | "email" | "emailConfirmed"> | null | undefined
-): boolean {
-  if (!user || !user.emailConfirmed) return false;
-  const ids = envList("LEADS_ADMIN_USER_ID");
-  if (ids.size === 0 || !ids.has(user.id.toLowerCase())) return false;
-  const emails = envList("LEADS_ADMIN_EMAIL");
-  if (emails.size > 0) {
-    return emails.has((user.email ?? "").trim().toLowerCase());
-  }
-  return true;
+export function getLeadAccess(ctx: AdminCtx) {
+  return { authenticated: ctx.triedAdmin, authorized: ctx.isAdmin } as const;
 }
-
-export function requireLeadOwner(
-  user: AuthUser | null | undefined
-): asserts user is AuthUser {
-  if (!user) {
-    throw new TRPCError({
-      code: "UNAUTHORIZED",
-      message: "Faça login para acessar o painel.",
-    });
-  }
-  if (!isLeadOwner(user)) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "Sua conta não tem permissão para acessar este painel.",
-    });
-  }
-}
-
-export function getLeadAccess(user: AuthUser | null | undefined) {
-  return {
-    authenticated: Boolean(user),
-    authorized: isLeadOwner(user),
-  } as const;
-}
-
 function getClientIp(ctx: TrpcContext): string {
   const forwarded = ctx.req.headers.get("x-forwarded-for");
   return (
@@ -230,19 +188,6 @@ function getTimeZoneParts(dateValue: Date) {
   };
 }
 
-function getTimeZoneOffsetMs(dateValue: Date): number {
-  const parts = getTimeZoneParts(dateValue);
-  return (
-    Date.UTC(
-      parts.year,
-      parts.month - 1,
-      parts.day,
-      parts.hour,
-      parts.minute,
-      parts.second
-    ) - dateValue.getTime()
-  );
-}
 
 function getBrasiliaDateKey(dateValue: Date): string {
   const parts = getTimeZoneParts(dateValue);
@@ -253,14 +198,6 @@ function getBrasiliaDateKey(dateValue: Date): string {
   ].join("-");
 }
 
-function getBrasiliaTodayRange(now = new Date()): { start: Date; end: Date } {
-  const parts = getTimeZoneParts(now);
-  const wallMidnight = Date.UTC(parts.year, parts.month - 1, parts.day);
-  const start = new Date(
-    wallMidnight - getTimeZoneOffsetMs(new Date(wallMidnight))
-  );
-  return { start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000) };
-}
 
 export function formatBrasiliaDate(
   dateValue: Date | string | null | undefined
@@ -273,21 +210,6 @@ export function formatBrasiliaDate(
   }).format(new Date(dateValue));
 }
 
-
-type LeadDbRow = {
-  id: number;
-  name: string;
-  company: string;
-  role: string;
-  email: string;
-  whatsapp: string;
-  challenge: LeadChallenge | null;
-  consent: boolean;
-  consent_version: string;
-  consented_at: string;
-  created_at: string;
-  updated_at: string;
-};
 
 export type LeadRow = {
   id: number;
@@ -303,81 +225,63 @@ export type LeadRow = {
   createdAt: Date;
   updatedAt: Date;
 };
-
-function toLeadRow(row: LeadDbRow): LeadRow {
-  return {
-    id: Number(row.id),
-    name: row.name,
-    company: row.company,
-    role: row.role,
-    email: row.email,
-    whatsapp: row.whatsapp,
-    challenge: row.challenge,
-    consent: row.consent,
-    consentVersion: row.consent_version,
-    consentedAt: new Date(row.consented_at),
-    createdAt: new Date(row.created_at),
-    updatedAt: new Date(row.updated_at),
-  };
+/** Chave estável por pessoa (e-mail + WhatsApp): reenvio atualiza sem duplicar. */
+export function leadKey(email: string, whatsapp: string): string {
+  return createHash("sha256")
+    .update(`${email}|${whatsapp}`)
+    .digest("hex")
+    .slice(0, 32);
 }
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function applyLeadFilters<Q extends { eq: any; or: any }>(
-  query: Q,
+function sortNewestFirst(leads: StoredLead[]): StoredLead[] {
+  return [...leads].sort((a, b) =>
+    a.createdAt === b.createdAt
+      ? b.key.localeCompare(a.key)
+      : b.createdAt.localeCompare(a.createdAt)
+  );
+}
+function toLeadRows(leads: StoredLead[]): LeadRow[] {
+  // id = ordem de chegada (1 = primeiro lead), estável entre listagens.
+  const oldestFirst = [...leads].sort((a, b) =>
+    a.createdAt === b.createdAt
+      ? a.key.localeCompare(b.key)
+      : a.createdAt.localeCompare(b.createdAt)
+  );
+  const ids = new Map(oldestFirst.map((lead, index) => [lead.key, index + 1]));
+  return sortNewestFirst(leads).map(lead => ({
+    id: ids.get(lead.key) ?? 0,
+    name: lead.name,
+    company: lead.company,
+    role: lead.role,
+    email: lead.email,
+    whatsapp: lead.whatsapp,
+    challenge: lead.challenge,
+    consent: lead.consent,
+    consentVersion: lead.consentVersion,
+    consentedAt: new Date(lead.consentedAt),
+    createdAt: new Date(lead.createdAt),
+    updatedAt: new Date(lead.updatedAt),
+  }));
+}
+function filterLeads(
+  rows: LeadRow[],
   input: { search?: string; challenge?: LeadChallenge }
-): Q {
-  let next = query;
-  if (input.challenge) next = next.eq("challenge", input.challenge);
-  // Remove caracteres que alterariam a sintaxe do filtro PostgREST.
-  const search = (input.search ?? "").replace(/[,()"\\*%]/g, " ").trim();
-  if (search) {
-    const term = `"*${search}*"`;
-    next = next.or(
-      ["name", "company", "role", "email"]
-        .map(column => `${column}.ilike.${term}`)
-        .join(",")
+): LeadRow[] {
+  const search = (input.search ?? "").trim().toLowerCase();
+  return rows.filter(row => {
+    if (input.challenge && row.challenge !== input.challenge) return false;
+    if (!search) return true;
+    return [row.name, row.company, row.role, row.email, row.whatsapp].some(
+      value => value.toLowerCase().includes(search)
     );
-  }
-  return next;
+  });
 }
-
-function isUniqueViolation(error: { code?: string } | null): boolean {
-  return error?.code === "23505";
-}
-
 export async function persistLead(input: LeadSubmitInput): Promise<void> {
-  const db = requireDatabase();
+  const store = requireStore();
   const now = new Date().toISOString();
-  const update = async () =>
-    db
-      .from(LEADS_TABLE)
-      .update({
-        name: input.name,
-        company: input.company,
-        role: input.role,
-        challenge: input.challenge ?? null,
-        consent: true,
-        consent_version: LEADS_CONSENT_VERSION,
-        consented_at: now,
-      })
-      .eq("email", input.email)
-      .eq("whatsapp", input.whatsapp);
-
-  const existing = await db
-    .from(LEADS_TABLE)
-    .select("id")
-    .eq("email", input.email)
-    .eq("whatsapp", input.whatsapp)
-    .limit(1);
-  if (existing.error) throw persistenceFailure("lead.select", existing.error);
-
-  if (existing.data && existing.data.length > 0) {
-    const result = await update();
-    if (result.error) throw persistenceFailure("lead.update", result.error);
-    return;
-  }
-
-  const inserted = await db.from(LEADS_TABLE).insert({
+  const key = leadKey(input.email, input.whatsapp);
+  const existing = await attempt("lead.get", () => store.getLead(key));
+  const lead: StoredLead = {
+    key,
     name: input.name,
     company: input.company,
     role: input.role,
@@ -385,20 +289,13 @@ export async function persistLead(input: LeadSubmitInput): Promise<void> {
     whatsapp: input.whatsapp,
     challenge: input.challenge ?? null,
     consent: true,
-    consent_version: LEADS_CONSENT_VERSION,
-    consented_at: now,
-  });
-  if (inserted.error) {
-    // Envio duplicado simultâneo: o par e-mail + WhatsApp já existe, então atualiza.
-    if (isUniqueViolation(inserted.error)) {
-      const result = await update();
-      if (!result.error) return;
-      throw persistenceFailure("lead.update", result.error);
-    }
-    throw persistenceFailure("lead.insert", inserted.error);
-  }
+    consentVersion: LEADS_CONSENT_VERSION,
+    consentedAt: now,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+  await attempt("lead.put", () => store.putLead(lead));
 }
-
 export async function submitLead(
   ctx: TrpcContext,
   rawInput: unknown
@@ -411,7 +308,6 @@ export async function submitLead(
   await persistLead(parsed.data);
   return { success: true, redirectUrl: LEADS_REDIRECT_URL };
 }
-
 export async function recordLeadInterest(
   ctx: TrpcContext,
   rawInput: unknown
@@ -419,94 +315,24 @@ export async function recordLeadInterest(
   assertRateLimit(ctx, "interest", INTEREST_RATE_LIMIT);
   const parsed = leadInterestInputSchema.safeParse(rawInput);
   if (!parsed.success) throw badRequest("Desafio inválido.");
-  const db = requireDatabase();
+  const store = requireStore();
   const day = getBrasiliaDateKey(new Date());
-  const { challenge } = parsed.data;
-
-  // Incremento otimista: só atualiza se o contador ainda tem o valor lido.
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const current = await db
-      .from(INTERESTS_TABLE)
-      .select("id,count")
-      .eq("challenge", challenge)
-      .eq("day", day)
-      .limit(1);
-    if (current.error) throw persistenceFailure("interest.select", current.error);
-    const row = current.data?.[0] as { id: number; count: number } | undefined;
-    if (!row) {
-      const inserted = await db
-        .from(INTERESTS_TABLE)
-        .insert({ challenge, day, count: 1 });
-      if (!inserted.error) return { success: true };
-      if (!isUniqueViolation(inserted.error))
-        throw persistenceFailure("interest.insert", inserted.error);
-      continue;
-    }
-    const updated = await db
-      .from(INTERESTS_TABLE)
-      .update({ count: row.count + 1 })
-      .eq("id", row.id)
-      .eq("count", row.count)
-      .select("id");
-    if (updated.error) throw persistenceFailure("interest.update", updated.error);
-    if (updated.data && updated.data.length > 0) return { success: true };
-  }
-  throw persistenceFailure();
+  await attempt("interest.put", () =>
+    store.addInterest(day, parsed.data.challenge)
+  );
+  return { success: true };
 }
-
-async function fetchAllPages<T>(
-  load: (from: number, to: number) => PromiseLike<{
-    data: T[] | null;
-    error: { code?: string } | null;
-  }>,
-  maxRows: number
-): Promise<T[]> {
-  const rows: T[] = [];
-  while (rows.length < maxRows) {
-    const from = rows.length;
-    const to = Math.min(from + PAGE_CHUNK, maxRows) - 1;
-    const { data, error } = await load(from, to);
-    if (error) throw persistenceFailure("select", error);
-    const chunk = data ?? [];
-    rows.push(...chunk);
-    if (chunk.length < to - from + 1) break;
-  }
-  return rows;
+async function loadAll(store: LeadStore) {
+  const [leads, interests] = await attempt("list", () =>
+    Promise.all([store.listLeads(), store.listInterests()])
+  );
+  return { rows: toLeadRows(leads), interests };
 }
-
-async function querySummary(db: SupabaseClient) {
-  const { start, end } = getBrasiliaTodayRange();
-  const [totalRes, todayRes, latestRes, profileRows, interestRes] =
-    await Promise.all([
-      db.from(LEADS_TABLE).select("id", { count: "exact", head: true }),
-      db
-        .from(LEADS_TABLE)
-        .select("id", { count: "exact", head: true })
-        .gte("created_at", start.toISOString())
-        .lt("created_at", end.toISOString()),
-      db
-        .from(LEADS_TABLE)
-        .select("created_at")
-        .order("created_at", { ascending: false })
-        .order("id", { ascending: false })
-        .limit(1),
-      fetchAllPages<{ company: string; challenge: LeadChallenge | null }>(
-        (from, to) =>
-          db
-            .from(LEADS_TABLE)
-            .select("company,challenge")
-            .order("id", { ascending: true })
-            .range(from, to),
-        100_000
-      ),
-      db.from(INTERESTS_TABLE).select("challenge,count"),
-    ]);
-  {
-    const failed =
-      totalRes.error || todayRes.error || latestRes.error || interestRes.error;
-    if (failed) throw persistenceFailure("summary", failed);
-  }
-
+function buildSummary(
+  rows: LeadRow[],
+  interests: Array<{ day: string; challenge: string }>
+) {
+  const today = getBrasiliaDateKey(new Date());
   const challengeLeads = Object.fromEntries(
     LEAD_CHALLENGES.map(challenge => [challenge, 0])
   ) as Record<LeadChallenge, number>;
@@ -514,67 +340,43 @@ async function querySummary(db: SupabaseClient) {
     LEAD_CHALLENGES.map(challenge => [challenge, 0])
   ) as Record<LeadChallenge, number>;
   const companies = new Set<string>();
-  for (const row of profileRows as Array<{
-    company: string;
-    challenge: LeadChallenge | null;
-  }>) {
+  let todayLeads = 0;
+  for (const row of rows) {
     companies.add(row.company.trim().toLowerCase());
     if (row.challenge && LEAD_CHALLENGES.includes(row.challenge))
       challengeLeads[row.challenge] += 1;
+    if (getBrasiliaDateKey(row.createdAt) === today) todayLeads += 1;
   }
-  let totalInterest = 0;
-  for (const row of (interestRes.data ?? []) as Array<{
-    challenge: LeadChallenge;
-    count: number;
-  }>) {
-    const value = Number(row.count ?? 0);
-    totalInterest += value;
-    if (LEAD_CHALLENGES.includes(row.challenge))
-      challengeInterests[row.challenge] += value;
+  for (const event of interests) {
+    if (LEAD_CHALLENGES.includes(event.challenge as LeadChallenge))
+      challengeInterests[event.challenge as LeadChallenge] += 1;
   }
-  const latest = (latestRes.data?.[0] as { created_at: string } | undefined)
-    ?.created_at;
   return {
-    totalLeads: Number(totalRes.count ?? 0),
-    todayLeads: Number(todayRes.count ?? 0),
+    totalLeads: rows.length,
+    todayLeads,
     uniqueCompanies: companies.size,
-    totalInterest,
-    latestLeadAt: latest ? new Date(latest) : null,
+    totalInterest: interests.length,
+    latestLeadAt: rows[0]?.createdAt ?? null,
     challengeLeads,
     challengeInterests,
   };
 }
-
-export async function listLeads(
-  user: AuthUser | null | undefined,
-  input: LeadListInput
-) {
-  requireLeadOwner(user);
-  const db = requireDatabase();
+export async function listLeads(ctx: AdminCtx, input: LeadListInput) {
+  requireLeadOwner(ctx);
+  const store = requireStore();
+  const { rows: all, interests } = await loadAll(store);
+  const filtered = filterLeads(all, input);
   const offset = (input.page - 1) * input.limit;
-  const [pageRes, summary] = await Promise.all([
-    applyLeadFilters(
-      db.from(LEADS_TABLE).select("*", { count: "exact" }),
-      input
-    )
-      .order("created_at", { ascending: false })
-      .order("id", { ascending: false })
-      .range(offset, offset + input.limit - 1),
-    querySummary(db),
-  ]);
-  if (pageRes.error) throw persistenceFailure("list", pageRes.error);
-  const rows = ((pageRes.data ?? []) as LeadDbRow[]).map(toLeadRow);
-  const total = Number(pageRes.count ?? 0);
+  const rows = filtered.slice(offset, offset + input.limit);
   return {
     rows,
-    total,
+    total: filtered.length,
     page: input.page,
     limit: input.limit,
-    hasNext: offset + rows.length < total,
-    summary,
+    hasNext: offset + rows.length < filtered.length,
+    summary: buildSummary(all, interests),
   };
 }
-
 function neutralizeCsvValue(value: string): string {
   const withoutControls = value.replace(/[\t\r\n]/g, " ").replace(/\s+$/u, "");
   return /^[\s]*[=+\-@]/u.test(withoutControls)
@@ -627,92 +429,43 @@ export function buildLeadsCsv(rows: LeadExportRow[]): string {
 }
 
 export async function exportLeads(
-  user: AuthUser | null | undefined,
+  ctx: AdminCtx,
   input: LeadExportInput
 ): Promise<{ csv: string; filename: string }> {
-  requireLeadOwner(user);
-  const db = requireDatabase();
-  const dbRows = await fetchAllPages<LeadDbRow>(
-    (from, to) =>
-      applyLeadFilters(db.from(LEADS_TABLE).select("*"), input)
-        .order("created_at", { ascending: false })
-        .order("id", { ascending: false })
-        .range(from, to),
-    LEADS_EXPORT_MAX_ROWS + 1
-  );
-  if (dbRows.length > LEADS_EXPORT_MAX_ROWS) {
+  requireLeadOwner(ctx);
+  const store = requireStore();
+  const { rows } = await loadAll(store);
+  const filtered = filterLeads(rows, input);
+  if (filtered.length > LEADS_EXPORT_MAX_ROWS) {
     throw badRequest(
       "A seleção possui mais de 10.000 contatos. Refine os filtros para exportar um arquivo completo."
     );
   }
-  return {
-    csv: buildLeadsCsv(dbRows.map(toLeadRow)),
-    filename: LEADS_EXPORT_FILENAME,
-  };
+  return { csv: buildLeadsCsv(filtered), filename: LEADS_EXPORT_FILENAME };
 }
-
 // Usado apenas em testes unitários; o código de produção nunca chama esta função.
 export function resetLeadRateLimiterForTests(): void {
   rateBuckets.clear();
 }
-
 /**
- * Diagnóstico público e seguro: informa só se a configuração existe e o código de
- * erro do banco (sem chaves, sem dados de leads).
+ * Diagnóstico público e seguro: informa só se a configuração existe e se o
+ * armazenamento responde (sem chaves, sem dados de leads).
  */
-export async function databaseHealth() {
-  const db = getSupabaseAdmin();
+export async function storageHealth() {
   const config = {
-    SUPABASE_URL: Boolean(process.env.SUPABASE_URL?.trim()),
-    SUPABASE_SECRET_KEY: Boolean(process.env.SUPABASE_SECRET_KEY?.trim()),
-    secretKeyFormat: (() => {
-      const key = process.env.SUPABASE_SECRET_KEY?.trim() ?? "";
-      if (!key) return "ausente";
-      if (key.startsWith("sb_secret_")) return "sb_secret";
-      if (key.startsWith("sb_publishable_")) return "publishable (errada)";
-      if (key.startsWith("eyJ")) return "jwt legado";
-      if (/^["']/.test(key)) return "começa com aspas (remova as aspas)";
-      if (/^bearer\s/i.test(key)) return "começa com 'Bearer' (remova)";
-      if (/\s/.test(key)) return "contém espaço ou quebra de linha";
-      return `desconhecido (começa com "${key.slice(0, 3)}", ${key.length} caracteres)`;
-    })(),
-    urlFormat: (() => {
-      const raw = process.env.SUPABASE_URL?.trim() ?? "";
-      if (!raw) return "ausente";
-      try {
-        const url = new URL(raw);
-        if (url.protocol !== "https:") return "não começa com https://";
-        if (!/^[a-z0-9]{20}\.supabase\.co$/.test(url.hostname))
-          return `host inesperado: ${url.hostname}`;
-        if (url.pathname !== "/" && url.pathname !== "")
-          return `tem caminho extra (${url.pathname}); use só https://<ref>.supabase.co`;
-        return "ok";
-      } catch {
-        return "não é uma URL válida";
-      }
-    })(),
-    LEADS_ADMIN_USER_ID: Boolean(process.env.LEADS_ADMIN_USER_ID?.trim()),
+    BLOB_READ_WRITE_TOKEN: Boolean(process.env.BLOB_READ_WRITE_TOKEN?.trim()),
+    LEADS_ADMIN_PASSWORD: Boolean(process.env.LEADS_ADMIN_PASSWORD?.trim()),
   };
-  if (!db) return { ok: false, config, leads: "sem configuração", interests: "sem configuração" };
-  const check = async (table: string) => {
-    try {
-      const { error, status } = await db
-        .from(table)
-        .select("id", { count: "exact", head: true });
-      if (!error) return "ok";
-      return `erro HTTP ${status} ${error.code ?? ""} ${error.message ?? ""} ${error.hint ?? ""}`.trim();
-    } catch (cause) {
-      return `falha de conexão: ${cause instanceof Error ? cause.message : String(cause)}`;
-    }
-  };
-  const [leadsStatus, interestsStatus] = await Promise.all([
-    check(LEADS_TABLE),
-    check(INTERESTS_TABLE),
-  ]);
-  return {
-    ok: leadsStatus === "ok" && interestsStatus === "ok",
-    config,
-    leads: leadsStatus,
-    interests: interestsStatus,
-  };
+  const store = getLeadStore();
+  if (!store) return { ok: false, config, storage: "sem configuração" };
+  try {
+    await store.listInterests();
+    return { ok: true, config, storage: "ok" };
+  } catch (cause) {
+    return {
+      ok: false,
+      config,
+      storage: `erro: ${cause instanceof Error ? cause.message : String(cause)}`,
+    };
+  }
 }
