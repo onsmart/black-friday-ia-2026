@@ -88,7 +88,14 @@ function badRequest(message: string): TRPCError {
   return new TRPCError({ code: "BAD_REQUEST", message });
 }
 
-function persistenceFailure(): TRPCError {
+type DbError = { code?: string; message?: string; hint?: string | null } | null;
+
+// Registra no log da função (Vercel > Logs) o motivo da falha, sem dados do lead.
+function persistenceFailure(where = "db", error?: DbError): TRPCError {
+  console.error(
+    `[leads] falha em ${where}:`,
+    error ? `${error.code ?? ""} ${error.message ?? ""} ${error.hint ?? ""}`.trim() : "sem detalhe"
+  );
   return new TRPCError({
     code: "INTERNAL_SERVER_ERROR",
     message: "Não foi possível salvar ou consultar os leads agora.",
@@ -97,7 +104,10 @@ function persistenceFailure(): TRPCError {
 
 function requireDatabase(): SupabaseClient {
   const db = getSupabaseAdmin();
-  if (!db) throw persistenceFailure();
+  if (!db)
+    throw persistenceFailure("config", {
+      message: "SUPABASE_URL ou SUPABASE_SECRET_KEY ausente",
+    });
   return db;
 }
 
@@ -359,11 +369,11 @@ export async function persistLead(input: LeadSubmitInput): Promise<void> {
     .eq("email", input.email)
     .eq("whatsapp", input.whatsapp)
     .limit(1);
-  if (existing.error) throw persistenceFailure();
+  if (existing.error) throw persistenceFailure("lead.select", existing.error);
 
   if (existing.data && existing.data.length > 0) {
     const result = await update();
-    if (result.error) throw persistenceFailure();
+    if (result.error) throw persistenceFailure("lead.update", result.error);
     return;
   }
 
@@ -383,8 +393,9 @@ export async function persistLead(input: LeadSubmitInput): Promise<void> {
     if (isUniqueViolation(inserted.error)) {
       const result = await update();
       if (!result.error) return;
+      throw persistenceFailure("lead.update", result.error);
     }
-    throw persistenceFailure();
+    throw persistenceFailure("lead.insert", inserted.error);
   }
 }
 
@@ -420,14 +431,15 @@ export async function recordLeadInterest(
       .eq("challenge", challenge)
       .eq("day", day)
       .limit(1);
-    if (current.error) throw persistenceFailure();
+    if (current.error) throw persistenceFailure("interest.select", current.error);
     const row = current.data?.[0] as { id: number; count: number } | undefined;
     if (!row) {
       const inserted = await db
         .from(INTERESTS_TABLE)
         .insert({ challenge, day, count: 1 });
       if (!inserted.error) return { success: true };
-      if (!isUniqueViolation(inserted.error)) throw persistenceFailure();
+      if (!isUniqueViolation(inserted.error))
+        throw persistenceFailure("interest.insert", inserted.error);
       continue;
     }
     const updated = await db
@@ -436,7 +448,7 @@ export async function recordLeadInterest(
       .eq("id", row.id)
       .eq("count", row.count)
       .select("id");
-    if (updated.error) throw persistenceFailure();
+    if (updated.error) throw persistenceFailure("interest.update", updated.error);
     if (updated.data && updated.data.length > 0) return { success: true };
   }
   throw persistenceFailure();
@@ -454,7 +466,7 @@ async function fetchAllPages<T>(
     const from = rows.length;
     const to = Math.min(from + PAGE_CHUNK, maxRows) - 1;
     const { data, error } = await load(from, to);
-    if (error) throw persistenceFailure();
+    if (error) throw persistenceFailure("select", error);
     const chunk = data ?? [];
     rows.push(...chunk);
     if (chunk.length < to - from + 1) break;
@@ -489,8 +501,11 @@ async function querySummary(db: SupabaseClient) {
       ),
       db.from(INTERESTS_TABLE).select("challenge,count"),
     ]);
-  if (totalRes.error || todayRes.error || latestRes.error || interestRes.error)
-    throw persistenceFailure();
+  {
+    const failed =
+      totalRes.error || todayRes.error || latestRes.error || interestRes.error;
+    if (failed) throw persistenceFailure("summary", failed);
+  }
 
   const challengeLeads = Object.fromEntries(
     LEAD_CHALLENGES.map(challenge => [challenge, 0])
@@ -547,7 +562,7 @@ export async function listLeads(
       .range(offset, offset + input.limit - 1),
     querySummary(db),
   ]);
-  if (pageRes.error) throw persistenceFailure();
+  if (pageRes.error) throw persistenceFailure("list", pageRes.error);
   const rows = ((pageRes.data ?? []) as LeadDbRow[]).map(toLeadRow);
   const total = Number(pageRes.count ?? 0);
   return {
@@ -639,4 +654,40 @@ export async function exportLeads(
 // Usado apenas em testes unitários; o código de produção nunca chama esta função.
 export function resetLeadRateLimiterForTests(): void {
   rateBuckets.clear();
+}
+
+/**
+ * Diagnóstico público e seguro: informa só se a configuração existe e o código de
+ * erro do banco (sem chaves, sem dados de leads).
+ */
+export async function databaseHealth() {
+  const db = getSupabaseAdmin();
+  const config = {
+    SUPABASE_URL: Boolean(process.env.SUPABASE_URL?.trim()),
+    SUPABASE_SECRET_KEY: Boolean(process.env.SUPABASE_SECRET_KEY?.trim()),
+    secretKeyFormat: (() => {
+      const key = process.env.SUPABASE_SECRET_KEY?.trim() ?? "";
+      if (!key) return "ausente";
+      if (key.startsWith("sb_secret_")) return "sb_secret";
+      if (key.startsWith("sb_publishable_")) return "publishable (errada)";
+      if (key.startsWith("eyJ")) return "jwt legado";
+      return "desconhecido";
+    })(),
+    LEADS_ADMIN_USER_ID: Boolean(process.env.LEADS_ADMIN_USER_ID?.trim()),
+  };
+  if (!db) return { ok: false, config, leads: "sem configuração", interests: "sem configuração" };
+  const check = async (table: string) => {
+    const { error } = await db.from(table).select("id", { count: "exact", head: true });
+    return error ? `erro ${error.code ?? ""} ${error.message ?? ""}`.trim() : "ok";
+  };
+  const [leadsStatus, interestsStatus] = await Promise.all([
+    check(LEADS_TABLE),
+    check(INTERESTS_TABLE),
+  ]);
+  return {
+    ok: leadsStatus === "ok" && interestsStatus === "ok",
+    config,
+    leads: leadsStatus,
+    interests: interestsStatus,
+  };
 }
