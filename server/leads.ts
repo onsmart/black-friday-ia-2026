@@ -1,29 +1,12 @@
 import { createHash } from "node:crypto";
-import {
-  and,
-  count,
-  countDistinct,
-  desc,
-  eq,
-  gte,
-  like,
-  lt,
-  or,
-  sql,
-  sum,
-  type SQL,
-} from "drizzle-orm";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
-import {
-  LEAD_CHALLENGES,
-  leadInterests,
-  leads,
-  type LeadChallenge,
-  type User,
-} from "../drizzle/schema";
-import { getDb } from "./db";
-import type { TrpcContext } from "./_core/context";
+import { LEAD_CHALLENGES, type LeadChallenge } from "../shared/leads.js";
+import type { AuthUser, TrpcContext } from "./context.js";
+import { getSupabaseAdmin } from "./supabase.js";
+
+export type { LeadChallenge };
 
 export const LEADS_REDIRECT_URL =
   "https://chat.whatsapp.com/Fbtxj8pSOa74rTPJlRAbEU";
@@ -31,13 +14,9 @@ export const LEADS_CONSENT_VERSION = "black-friday-ia-2026-v1";
 export const LEADS_EXPORT_FILENAME = "black-friday-ia-2026-leads.csv";
 export const LEADS_EXPORT_MAX_ROWS = 10_000;
 
-// Server-only configuration. Leave blank to deny all administrative access.
-const OWNER_EMAIL_ALLOWLIST = new Set(
-  (process.env.LEADS_ADMIN_EMAIL ?? "")
-    .split(",")
-    .map(email => email.trim().toLowerCase())
-    .filter(Boolean)
-);
+const LEADS_TABLE = "bfia_leads";
+const INTERESTS_TABLE = "bfia_lead_interests";
+const PAGE_CHUNK = 1000; // limite padrão de linhas por requisição do Supabase (PostgREST)
 
 const BRAZIL_TIME_ZONE = "America/Sao_Paulo";
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
@@ -109,13 +88,6 @@ function badRequest(message: string): TRPCError {
   return new TRPCError({ code: "BAD_REQUEST", message });
 }
 
-function databaseUnavailable(): TRPCError {
-  return new TRPCError({
-    code: "INTERNAL_SERVER_ERROR",
-    message: "Não foi possível salvar ou consultar os leads agora.",
-  });
-}
-
 function persistenceFailure(): TRPCError {
   return new TRPCError({
     code: "INTERNAL_SERVER_ERROR",
@@ -123,28 +95,42 @@ function persistenceFailure(): TRPCError {
   });
 }
 
-async function requireDatabase() {
-  const db = await getDb();
-  if (!db) throw databaseUnavailable();
+function requireDatabase(): SupabaseClient {
+  const db = getSupabaseAdmin();
+  if (!db) throw persistenceFailure();
   return db;
 }
 
-function normalizeEmail(email: string | null | undefined): string {
-  return typeof email === "string" ? email.trim().toLowerCase() : "";
-}
-
-export function isLeadOwner(
-  user: Pick<User, "email"> | null | undefined
-): boolean {
-  const normalizedEmail = normalizeEmail(user?.email);
-  return (
-    normalizedEmail.length > 0 && OWNER_EMAIL_ALLOWLIST.has(normalizedEmail)
+// ---------------------------------------------------------------------------
+// Autorização do painel: somente o(s) UUID(s) do Supabase Auth listados em
+// LEADS_ADMIN_USER_ID. Se LEADS_ADMIN_EMAIL também estiver definido, o e-mail da
+// sessão precisa coincidir. Variáveis vazias negam todo o acesso administrativo.
+// ---------------------------------------------------------------------------
+function envList(name: string): Set<string> {
+  return new Set(
+    (process.env[name] ?? "")
+      .split(",")
+      .map(value => value.trim().toLowerCase())
+      .filter(Boolean)
   );
 }
 
+export function isLeadOwner(
+  user: Pick<AuthUser, "id" | "email" | "emailConfirmed"> | null | undefined
+): boolean {
+  if (!user || !user.emailConfirmed) return false;
+  const ids = envList("LEADS_ADMIN_USER_ID");
+  if (ids.size === 0 || !ids.has(user.id.toLowerCase())) return false;
+  const emails = envList("LEADS_ADMIN_EMAIL");
+  if (emails.size > 0) {
+    return emails.has((user.email ?? "").trim().toLowerCase());
+  }
+  return true;
+}
+
 export function requireLeadOwner(
-  user: User | null | undefined
-): asserts user is User {
+  user: AuthUser | null | undefined
+): asserts user is AuthUser {
   if (!user) {
     throw new TRPCError({
       code: "UNAUTHORIZED",
@@ -159,7 +145,7 @@ export function requireLeadOwner(
   }
 }
 
-export function getLeadAccess(user: Pick<User, "email"> | null | undefined) {
+export function getLeadAccess(user: AuthUser | null | undefined) {
   return {
     authenticated: Boolean(user),
     authorized: isLeadOwner(user),
@@ -167,12 +153,10 @@ export function getLeadAccess(user: Pick<User, "email"> | null | undefined) {
 }
 
 function getClientIp(ctx: TrpcContext): string {
-  const forwarded = ctx.req.headers["x-forwarded-for"];
-  const forwardedValue = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  const forwarded = ctx.req.headers.get("x-forwarded-for");
   return (
-    forwardedValue?.split(",")[0]?.trim() ||
-    ctx.req.ip ||
-    ctx.req.socket?.remoteAddress ||
+    forwarded?.split(",")[0]?.trim() ||
+    ctx.req.headers.get("x-real-ip")?.trim() ||
     "unknown"
   );
 }
@@ -181,11 +165,12 @@ function rateLimitKey(action: string, ip: string): string {
   return `${action}:${createHash("sha256").update(ip).digest("hex").slice(0, 32)}`;
 }
 
+// Limitador em memória: reduz abuso por instância da função, mas não é global em
+// ambiente serverless. Para proteção forte, ative o Vercel Firewall / Rate Limiting.
 function consumeRateLimit(key: string, max: number, now = Date.now()): boolean {
   for (const [storedKey, bucket] of rateBuckets) {
     if (bucket.resetAt <= now) rateBuckets.delete(storedKey);
   }
-
   let bucket = rateBuckets.get(key);
   if (!bucket) {
     if (rateBuckets.size >= RATE_LIMITER_MAX_ENTRIES) {
@@ -195,33 +180,17 @@ function consumeRateLimit(key: string, max: number, now = Date.now()): boolean {
     bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
     rateBuckets.set(key, bucket);
   }
-
   if (bucket.count >= max) return false;
   bucket.count += 1;
   return true;
 }
 
-function assertSubmitRateLimit(ctx: TrpcContext): void {
-  if (
-    !consumeRateLimit(
-      rateLimitKey("submit", getClientIp(ctx)),
-      SUBMIT_RATE_LIMIT
-    )
-  ) {
-    throw new TRPCError({
-      code: "TOO_MANY_REQUESTS",
-      message: "Muitas tentativas. Aguarde alguns minutos e tente novamente.",
-    });
-  }
-}
-
-function assertInterestRateLimit(ctx: TrpcContext): void {
-  if (
-    !consumeRateLimit(
-      rateLimitKey("interest", getClientIp(ctx)),
-      INTEREST_RATE_LIMIT
-    )
-  ) {
+function assertRateLimit(
+  ctx: TrpcContext,
+  action: string,
+  max: number
+): void {
+  if (!consumeRateLimit(rateLimitKey(action, getClientIp(ctx)), max)) {
     throw new TRPCError({
       code: "TOO_MANY_REQUESTS",
       message: "Muitas tentativas. Aguarde alguns minutos e tente novamente.",
@@ -294,63 +263,127 @@ export function formatBrasiliaDate(
   }).format(new Date(dateValue));
 }
 
-function escapeLike(value: string): string {
-  return value.replace(/[\\%_]/g, character => `\\${character}`);
+
+type LeadDbRow = {
+  id: number;
+  name: string;
+  company: string;
+  role: string;
+  email: string;
+  whatsapp: string;
+  challenge: LeadChallenge | null;
+  consent: boolean;
+  consent_version: string;
+  consented_at: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type LeadRow = {
+  id: number;
+  name: string;
+  company: string;
+  role: string;
+  email: string;
+  whatsapp: string;
+  challenge: LeadChallenge | null;
+  consent: boolean;
+  consentVersion: string;
+  consentedAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+function toLeadRow(row: LeadDbRow): LeadRow {
+  return {
+    id: Number(row.id),
+    name: row.name,
+    company: row.company,
+    role: row.role,
+    email: row.email,
+    whatsapp: row.whatsapp,
+    challenge: row.challenge,
+    consent: row.consent,
+    consentVersion: row.consent_version,
+    consentedAt: new Date(row.consented_at),
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+  };
 }
 
-function buildLeadWhere(input: {
-  search?: string;
-  challenge?: LeadChallenge;
-}): SQL | undefined {
-  const clauses: SQL[] = [];
-  if (input.challenge) clauses.push(eq(leads.challenge, input.challenge));
-
-  const search = input.search?.trim();
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function applyLeadFilters<Q extends { eq: any; or: any }>(
+  query: Q,
+  input: { search?: string; challenge?: LeadChallenge }
+): Q {
+  let next = query;
+  if (input.challenge) next = next.eq("challenge", input.challenge);
+  // Remove caracteres que alterariam a sintaxe do filtro PostgREST.
+  const search = (input.search ?? "").replace(/[,()"\\*%]/g, " ").trim();
   if (search) {
-    const pattern = `%${escapeLike(search)}%`;
-    const searchClause = or(
-      like(leads.name, pattern),
-      like(leads.company, pattern),
-      like(leads.role, pattern),
-      like(leads.email, pattern)
+    const term = `"*${search}*"`;
+    next = next.or(
+      ["name", "company", "role", "email"]
+        .map(column => `${column}.ilike.${term}`)
+        .join(",")
     );
-    if (searchClause) clauses.push(searchClause);
   }
+  return next;
+}
 
-  return clauses.length > 0 ? and(...clauses) : undefined;
+function isUniqueViolation(error: { code?: string } | null): boolean {
+  return error?.code === "23505";
 }
 
 export async function persistLead(input: LeadSubmitInput): Promise<void> {
-  const db = await requireDatabase();
-  const now = new Date();
-
-  try {
-    await db
-      .insert(leads)
-      .values({
+  const db = requireDatabase();
+  const now = new Date().toISOString();
+  const update = async () =>
+    db
+      .from(LEADS_TABLE)
+      .update({
         name: input.name,
         company: input.company,
         role: input.role,
-        email: input.email,
-        whatsapp: input.whatsapp,
-        challenge: input.challenge,
+        challenge: input.challenge ?? null,
         consent: true,
-        consentVersion: LEADS_CONSENT_VERSION,
-        consentedAt: now,
+        consent_version: LEADS_CONSENT_VERSION,
+        consented_at: now,
       })
-      .onDuplicateKeyUpdate({
-        set: {
-          name: input.name,
-          company: input.company,
-          role: input.role,
-          challenge: input.challenge ?? null,
-          consent: true,
-          consentVersion: LEADS_CONSENT_VERSION,
-          consentedAt: now,
-          updatedAt: now,
-        },
-      });
-  } catch {
+      .eq("email", input.email)
+      .eq("whatsapp", input.whatsapp);
+
+  const existing = await db
+    .from(LEADS_TABLE)
+    .select("id")
+    .eq("email", input.email)
+    .eq("whatsapp", input.whatsapp)
+    .limit(1);
+  if (existing.error) throw persistenceFailure();
+
+  if (existing.data && existing.data.length > 0) {
+    const result = await update();
+    if (result.error) throw persistenceFailure();
+    return;
+  }
+
+  const inserted = await db.from(LEADS_TABLE).insert({
+    name: input.name,
+    company: input.company,
+    role: input.role,
+    email: input.email,
+    whatsapp: input.whatsapp,
+    challenge: input.challenge ?? null,
+    consent: true,
+    consent_version: LEADS_CONSENT_VERSION,
+    consented_at: now,
+  });
+  if (inserted.error) {
+    // Envio duplicado simultâneo: o par e-mail + WhatsApp já existe, então atualiza.
+    if (isUniqueViolation(inserted.error)) {
+      const result = await update();
+      if (!result.error) return;
+    }
     throw persistenceFailure();
   }
 }
@@ -359,13 +392,11 @@ export async function submitLead(
   ctx: TrpcContext,
   rawInput: unknown
 ): Promise<{ success: true; redirectUrl: string }> {
-  assertSubmitRateLimit(ctx);
-
+  assertRateLimit(ctx, "submit", SUBMIT_RATE_LIMIT);
   const parsed = leadSubmitSchema.safeParse(rawInput);
   if (!parsed.success)
     throw badRequest("Confira os campos obrigatórios e tente novamente.");
   if (parsed.data.website.length > 0) throw badRequest("Solicitação inválida.");
-
   await persistLead(parsed.data);
   return { success: true, redirectUrl: LEADS_REDIRECT_URL };
 }
@@ -374,82 +405,92 @@ export async function recordLeadInterest(
   ctx: TrpcContext,
   rawInput: unknown
 ): Promise<{ success: true }> {
-  assertInterestRateLimit(ctx);
+  assertRateLimit(ctx, "interest", INTEREST_RATE_LIMIT);
   const parsed = leadInterestInputSchema.safeParse(rawInput);
   if (!parsed.success) throw badRequest("Desafio inválido.");
+  const db = requireDatabase();
+  const day = getBrasiliaDateKey(new Date());
+  const { challenge } = parsed.data;
 
-  const db = await requireDatabase();
-  try {
-    await db
-      .insert(leadInterests)
-      .values({
-        challenge: parsed.data.challenge,
-        day: getBrasiliaDateKey(new Date()),
-        count: 1,
-      })
-      .onDuplicateKeyUpdate({
-        set: {
-          count: sql`${leadInterests.count} + 1`,
-          updatedAt: new Date(),
-        },
-      });
-  } catch {
-    throw persistenceFailure();
+  // Incremento otimista: só atualiza se o contador ainda tem o valor lido.
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const current = await db
+      .from(INTERESTS_TABLE)
+      .select("id,count")
+      .eq("challenge", challenge)
+      .eq("day", day)
+      .limit(1);
+    if (current.error) throw persistenceFailure();
+    const row = current.data?.[0] as { id: number; count: number } | undefined;
+    if (!row) {
+      const inserted = await db
+        .from(INTERESTS_TABLE)
+        .insert({ challenge, day, count: 1 });
+      if (!inserted.error) return { success: true };
+      if (!isUniqueViolation(inserted.error)) throw persistenceFailure();
+      continue;
+    }
+    const updated = await db
+      .from(INTERESTS_TABLE)
+      .update({ count: row.count + 1 })
+      .eq("id", row.id)
+      .eq("count", row.count)
+      .select("id");
+    if (updated.error) throw persistenceFailure();
+    if (updated.data && updated.data.length > 0) return { success: true };
   }
-
-  return { success: true };
+  throw persistenceFailure();
 }
 
-const leadRowSelection = {
-  id: leads.id,
-  name: leads.name,
-  company: leads.company,
-  role: leads.role,
-  email: leads.email,
-  whatsapp: leads.whatsapp,
-  challenge: leads.challenge,
-  consent: leads.consent,
-  consentVersion: leads.consentVersion,
-  consentedAt: leads.consentedAt,
-  createdAt: leads.createdAt,
-  updatedAt: leads.updatedAt,
-};
+async function fetchAllPages<T>(
+  load: (from: number, to: number) => PromiseLike<{
+    data: T[] | null;
+    error: { code?: string } | null;
+  }>,
+  maxRows: number
+): Promise<T[]> {
+  const rows: T[] = [];
+  while (rows.length < maxRows) {
+    const from = rows.length;
+    const to = Math.min(from + PAGE_CHUNK, maxRows) - 1;
+    const { data, error } = await load(from, to);
+    if (error) throw persistenceFailure();
+    const chunk = data ?? [];
+    rows.push(...chunk);
+    if (chunk.length < to - from + 1) break;
+  }
+  return rows;
+}
 
-async function querySummary(db: Awaited<ReturnType<typeof requireDatabase>>) {
+async function querySummary(db: SupabaseClient) {
   const { start, end } = getBrasiliaTodayRange();
-  const [
-    totalRows,
-    todayRows,
-    companyRows,
-    interestRows,
-    latestRows,
-    challengeRows,
-    interestChallengeRows,
-  ] = await Promise.all([
-    db.select({ value: count() }).from(leads),
-    db
-      .select({ value: count() })
-      .from(leads)
-      .where(and(gte(leads.createdAt, start), lt(leads.createdAt, end))),
-    db.select({ value: countDistinct(leads.company) }).from(leads),
-    db.select({ value: sum(leadInterests.count) }).from(leadInterests),
-    db
-      .select({ createdAt: leads.createdAt })
-      .from(leads)
-      .orderBy(desc(leads.createdAt), desc(leads.id))
-      .limit(1),
-    db
-      .select({ challenge: leads.challenge, value: count() })
-      .from(leads)
-      .groupBy(leads.challenge),
-    db
-      .select({
-        challenge: leadInterests.challenge,
-        value: sum(leadInterests.count),
-      })
-      .from(leadInterests)
-      .groupBy(leadInterests.challenge),
-  ]);
+  const [totalRes, todayRes, latestRes, profileRows, interestRes] =
+    await Promise.all([
+      db.from(LEADS_TABLE).select("id", { count: "exact", head: true }),
+      db
+        .from(LEADS_TABLE)
+        .select("id", { count: "exact", head: true })
+        .gte("created_at", start.toISOString())
+        .lt("created_at", end.toISOString()),
+      db
+        .from(LEADS_TABLE)
+        .select("created_at")
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .limit(1),
+      fetchAllPages<{ company: string; challenge: LeadChallenge | null }>(
+        (from, to) =>
+          db
+            .from(LEADS_TABLE)
+            .select("company,challenge")
+            .order("id", { ascending: true })
+            .range(from, to),
+        100_000
+      ),
+      db.from(INTERESTS_TABLE).select("challenge,count"),
+    ]);
+  if (totalRes.error || todayRes.error || latestRes.error || interestRes.error)
+    throw persistenceFailure();
 
   const challengeLeads = Object.fromEntries(
     LEAD_CHALLENGES.map(challenge => [challenge, 0])
@@ -457,60 +498,66 @@ async function querySummary(db: Awaited<ReturnType<typeof requireDatabase>>) {
   const challengeInterests = Object.fromEntries(
     LEAD_CHALLENGES.map(challenge => [challenge, 0])
   ) as Record<LeadChallenge, number>;
-
-  for (const row of challengeRows) {
-    if (row.challenge) challengeLeads[row.challenge] = Number(row.value);
+  const companies = new Set<string>();
+  for (const row of profileRows as Array<{
+    company: string;
+    challenge: LeadChallenge | null;
+  }>) {
+    companies.add(row.company.trim().toLowerCase());
+    if (row.challenge && LEAD_CHALLENGES.includes(row.challenge))
+      challengeLeads[row.challenge] += 1;
   }
-  for (const row of interestChallengeRows) {
-    challengeInterests[row.challenge] = Number(row.value ?? 0);
+  let totalInterest = 0;
+  for (const row of (interestRes.data ?? []) as Array<{
+    challenge: LeadChallenge;
+    count: number;
+  }>) {
+    const value = Number(row.count ?? 0);
+    totalInterest += value;
+    if (LEAD_CHALLENGES.includes(row.challenge))
+      challengeInterests[row.challenge] += value;
   }
-
+  const latest = (latestRes.data?.[0] as { created_at: string } | undefined)
+    ?.created_at;
   return {
-    totalLeads: Number(totalRows[0]?.value ?? 0),
-    todayLeads: Number(todayRows[0]?.value ?? 0),
-    uniqueCompanies: Number(companyRows[0]?.value ?? 0),
-    totalInterest: Number(interestRows[0]?.value ?? 0),
-    latestLeadAt: latestRows[0]?.createdAt ?? null,
+    totalLeads: Number(totalRes.count ?? 0),
+    todayLeads: Number(todayRes.count ?? 0),
+    uniqueCompanies: companies.size,
+    totalInterest,
+    latestLeadAt: latest ? new Date(latest) : null,
     challengeLeads,
     challengeInterests,
   };
 }
 
 export async function listLeads(
-  user: User | null | undefined,
+  user: AuthUser | null | undefined,
   input: LeadListInput
 ) {
   requireLeadOwner(user);
-  const db = await requireDatabase();
-  const where = buildLeadWhere(input);
+  const db = requireDatabase();
   const offset = (input.page - 1) * input.limit;
-
-  try {
-    const [rows, totalRows, summary] = await Promise.all([
-      db
-        .select(leadRowSelection)
-        .from(leads)
-        .where(where)
-        .orderBy(desc(leads.createdAt), desc(leads.id))
-        .limit(input.limit)
-        .offset(offset),
-      db.select({ value: count() }).from(leads).where(where),
-      querySummary(db),
-    ]);
-    const total = Number(totalRows[0]?.value ?? 0);
-
-    return {
-      rows,
-      total,
-      page: input.page,
-      limit: input.limit,
-      hasNext: offset + rows.length < total,
-      summary,
-    };
-  } catch (error) {
-    if (error instanceof TRPCError) throw error;
-    throw persistenceFailure();
-  }
+  const [pageRes, summary] = await Promise.all([
+    applyLeadFilters(
+      db.from(LEADS_TABLE).select("*", { count: "exact" }),
+      input
+    )
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + input.limit - 1),
+    querySummary(db),
+  ]);
+  if (pageRes.error) throw persistenceFailure();
+  const rows = ((pageRes.data ?? []) as LeadDbRow[]).map(toLeadRow);
+  const total = Number(pageRes.count ?? 0);
+  return {
+    rows,
+    total,
+    page: input.page,
+    limit: input.limit,
+    hasNext: offset + rows.length < total,
+    summary,
+  };
 }
 
 function neutralizeCsvValue(value: string): string {
@@ -565,33 +612,31 @@ export function buildLeadsCsv(rows: LeadExportRow[]): string {
 }
 
 export async function exportLeads(
-  user: User | null | undefined,
+  user: AuthUser | null | undefined,
   input: LeadExportInput
 ): Promise<{ csv: string; filename: string }> {
   requireLeadOwner(user);
-  const db = await requireDatabase();
-  const where = buildLeadWhere(input);
-
-  try {
-    const rows = await db
-      .select(leadRowSelection)
-      .from(leads)
-      .where(where)
-      .orderBy(desc(leads.createdAt), desc(leads.id))
-      .limit(LEADS_EXPORT_MAX_ROWS + 1);
-    if (rows.length > LEADS_EXPORT_MAX_ROWS) {
-      throw badRequest(
-        "A seleção possui mais de 10.000 contatos. Refine os filtros para exportar um arquivo completo."
-      );
-    }
-    return { csv: buildLeadsCsv(rows), filename: LEADS_EXPORT_FILENAME };
-  } catch (error) {
-    if (error instanceof TRPCError) throw error;
-    throw persistenceFailure();
+  const db = requireDatabase();
+  const dbRows = await fetchAllPages<LeadDbRow>(
+    (from, to) =>
+      applyLeadFilters(db.from(LEADS_TABLE).select("*"), input)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, to),
+    LEADS_EXPORT_MAX_ROWS + 1
+  );
+  if (dbRows.length > LEADS_EXPORT_MAX_ROWS) {
+    throw badRequest(
+      "A seleção possui mais de 10.000 contatos. Refine os filtros para exportar um arquivo completo."
+    );
   }
+  return {
+    csv: buildLeadsCsv(dbRows.map(toLeadRow)),
+    filename: LEADS_EXPORT_FILENAME,
+  };
 }
 
-// Kept for unit tests only; production code never calls this function.
+// Usado apenas em testes unitários; o código de produção nunca chama esta função.
 export function resetLeadRateLimiterForTests(): void {
   rateBuckets.clear();
 }

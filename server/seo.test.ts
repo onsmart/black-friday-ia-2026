@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { privatePage } from "./_core/vite";
+import { privatePage } from "../scripts/private-page";
 
 const template =
-  '<html><head><title>Campanha</title><meta name="description" content="Campanha pública" /><meta property="og:title" content="Campanha" /><link rel="canonical" href="https://example.com/" /><script type="application/ld+json">{"@type":"FAQPage"}</script></head><body><div id="root"><main><div>Conteúdo público</div></main></div><script src="/api/platform/config.js"></script><script type="module" src="/assets/main.js"></script></body></html>';
+  '<html><head><title>Campanha</title><meta name="description" content="Campanha pública" /><meta property="og:title" content="Campanha" /><link rel="canonical" href="https://example.com/" /><script type="application/ld+json">{"@type":"FAQPage"}</script></head><body><div id="root"><main><div>Conteúdo público</div></main></div><script type="module" src="/assets/main.js"></script></body></html>';
 
 describe("HTML privado e status de páginas inexistentes", () => {
   it("remove conteúdo público e metadata da campanha no painel", () => {

@@ -734,3 +734,30 @@
     transition: none;
   }
 }
+
+.admin-login-form {
+  display: grid;
+  gap: 0.9rem;
+  margin: 1.25rem 0 0.5rem;
+  text-align: left;
+  width: 100%;
+}
+.admin-login-form label {
+  color: rgba(255, 255, 255, 0.78);
+  display: grid;
+  font-size: 0.85rem;
+  gap: 0.4rem;
+}
+.admin-login-form input {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 11px;
+  color: #fff;
+  font: inherit;
+  min-height: 2.9rem;
+  padding: 0 0.9rem;
+}
+.admin-login-form input:focus-visible {
+  border-color: var(--admin-cyan);
+  outline: 2px solid rgba(52, 244, 253, 0.35);
+}

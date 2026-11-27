@@ -1,63 +1,34 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { TrpcContext } from "./_core/context";
 import { appRouter } from "./routers";
-import { getDb } from "./db";
+import type { AuthUser, TrpcContext } from "./context";
+import { createFakeSupabase } from "./fakeSupabase";
+import { getSupabaseAdmin } from "./supabase";
 import {
   buildLeadsCsv,
   getLeadAccess,
   resetLeadRateLimiterForTests,
 } from "./leads";
-import type { User } from "../drizzle/schema";
 
-vi.hoisted(() => {
-  process.env.LEADS_ADMIN_EMAIL = "owner@example.com";
-});
+vi.mock("./supabase", () => ({ getSupabaseAdmin: vi.fn() }));
+const mockedAdmin = vi.mocked(getSupabaseAdmin);
 
-vi.mock("./db", () => ({
-  getDb: vi.fn(),
-}));
+const OWNER_ID = "11111111-1111-4111-8111-111111111111";
 
-const mockedGetDb = vi.mocked(getDb);
-
-type FakeDb = {
-  insert: ReturnType<typeof vi.fn>;
-};
-
-function createFakeDb(
-  onDuplicateKeyUpdate = vi.fn().mockResolvedValue(undefined)
-): FakeDb & {
-  values: ReturnType<typeof vi.fn>;
-  onDuplicateKeyUpdate: ReturnType<typeof vi.fn>;
-} {
-  const values = vi.fn().mockReturnValue({ onDuplicateKeyUpdate });
-  const insert = vi.fn().mockReturnValue({ values });
-  return { insert, values, onDuplicateKeyUpdate };
-}
-
-function createUser(email: string, role: "user" | "admin" = "user"): User {
-  const now = new Date();
+function user(overrides: Partial<AuthUser> = {}): AuthUser {
   return {
-    id: 1,
-    openId: "manus-user",
-    name: "Conta de teste",
-    email,
-    loginMethod: "manus",
-    role,
-    createdAt: now,
-    updatedAt: now,
-    lastSignedIn: now,
+    id: OWNER_ID,
+    email: "owner@example.com",
+    emailConfirmed: true,
+    ...overrides,
   };
 }
 
-function createContext(user: User | null, ip = "203.0.113.20"): TrpcContext {
+function ctx(u: AuthUser | null, ip = "203.0.113.20"): TrpcContext {
   return {
-    user,
-    req: {
+    user: u,
+    req: new Request("https://example.test/api/trpc", {
       headers: { "x-forwarded-for": ip },
-      ip,
-      socket: { remoteAddress: ip },
-    } as unknown as TrpcContext["req"],
-    res: {} as TrpcContext["res"],
+    }),
   };
 }
 
@@ -72,98 +43,117 @@ const validInput = {
   website: "",
 };
 
-describe("leads access control", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    resetLeadRateLimiterForTests();
-  });
+beforeEach(() => {
+  vi.clearAllMocks();
+  resetLeadRateLimiterForTests();
+  vi.stubEnv("LEADS_ADMIN_USER_ID", OWNER_ID);
+  vi.stubEnv("LEADS_ADMIN_EMAIL", "owner@example.com");
+});
 
-  it("fails closed for an authenticated account outside the email allowlist", async () => {
+describe("controle de acesso do painel", () => {
+  it("nega contas fora da lista sem tocar no banco", async () => {
     const caller = appRouter.createCaller(
-      createContext(createUser("other@example.com", "admin"))
+      ctx(user({ id: "22222222-2222-4222-8222-222222222222" }))
     );
-
-    await expect(
-      caller.leads.list({ page: 1, limit: 50 })
-    ).rejects.toMatchObject({ code: "FORBIDDEN" });
-    await expect(caller.leads.export({})).rejects.toMatchObject({
-      code: "FORBIDDEN",
-    });
-    expect(mockedGetDb).not.toHaveBeenCalled();
+    await expect(caller.leads.list({ page: 1, limit: 50 })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(caller.leads.export({})).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(mockedAdmin).not.toHaveBeenCalled();
   });
 
-  it("authorizes only the normalized owner email, independent of generic role", () => {
-    expect(getLeadAccess(createUser("  OWNER@EXAMPLE.COM  "))).toEqual({
-      authenticated: true,
-      authorized: true,
-    });
-    expect(getLeadAccess(createUser("owner@example.com", "user"))).toEqual({
-      authenticated: true,
-      authorized: true,
-    });
-    expect(getLeadAccess(null)).toEqual({
-      authenticated: false,
-      authorized: false,
-    });
+  it("exige sessão", async () => {
+    const caller = appRouter.createCaller(ctx(null));
+    await expect(caller.leads.list({ page: 1, limit: 50 })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+  });
+
+  it("autoriza só o UUID listado, com e-mail confirmado e coincidente", () => {
+    expect(getLeadAccess(user())).toEqual({ authenticated: true, authorized: true });
+    expect(getLeadAccess(user({ email: "  OWNER@EXAMPLE.COM " })).authorized).toBe(true);
+    expect(getLeadAccess(user({ email: "outra@example.com" })).authorized).toBe(false);
+    expect(getLeadAccess(user({ emailConfirmed: false })).authorized).toBe(false);
+    expect(getLeadAccess(null)).toEqual({ authenticated: false, authorized: false });
+  });
+
+  it("nega todos quando LEADS_ADMIN_USER_ID está vazio", () => {
+    vi.stubEnv("LEADS_ADMIN_USER_ID", "");
+    expect(getLeadAccess(user()).authorized).toBe(false);
   });
 });
 
 describe("leads.submit", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    resetLeadRateLimiterForTests();
+  it("rejeita consentimento ausente e honeypot antes de acessar o banco", async () => {
+    const caller = appRouter.createCaller(ctx(null));
+    await expect(caller.leads.submit({ ...validInput, consent: false } as never)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(caller.leads.submit({ ...validInput, website: "https://spam.invalid" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(mockedAdmin).not.toHaveBeenCalled();
   });
 
-  it("rejects invalid consent and honeypot input before database access", async () => {
-    const fakeDb = createFakeDb();
-    mockedGetDb.mockResolvedValue(fakeDb as never);
-    const caller = appRouter.createCaller(createContext(null));
-
-    await expect(
-      caller.leads.submit({ ...validInput, consent: false } as never)
-    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-    await expect(
-      caller.leads.submit({ ...validInput, website: "https://spam.invalid" })
-    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-    expect(mockedGetDb).not.toHaveBeenCalled();
+  it("grava normalizado e devolve o redirecionamento; reenvio atualiza sem duplicar", async () => {
+    const fake = createFakeSupabase();
+    mockedAdmin.mockReturnValue(fake.client);
+    const caller = appRouter.createCaller(ctx(null));
+    const expected = { success: true, redirectUrl: "https://chat.whatsapp.com/Fbtxj8pSOa74rTPJlRAbEU" };
+    await expect(caller.leads.submit(validInput)).resolves.toEqual(expected);
+    expect(fake.tables.bfia_leads).toHaveLength(1);
+    expect(fake.tables.bfia_leads[0]).toMatchObject({
+      email: "owner@example.com",
+      whatsapp: "5511999990000",
+      consent: true,
+      consent_version: "black-friday-ia-2026-v1",
+    });
+    await expect(caller.leads.submit({ ...validInput, role: "CEO" })).resolves.toEqual(expected);
+    expect(fake.tables.bfia_leads).toHaveLength(1);
+    expect(fake.tables.bfia_leads[0].role).toBe("CEO");
   });
 
-  it("returns the redirect only after the idempotent insert has resolved", async () => {
-    let resolveInsert!: () => void;
-    const insertDone = new Promise<void>(resolve => {
-      resolveInsert = resolve;
-    });
-    const onDuplicateKeyUpdate = vi.fn(() => insertDone);
-    const fakeDb = createFakeDb(onDuplicateKeyUpdate);
-    mockedGetDb.mockResolvedValue(fakeDb as never);
-    const caller = appRouter.createCaller(createContext(null));
-
-    let settled = false;
-    const resultPromise = caller.leads.submit(validInput).then(result => {
-      settled = true;
-      return result;
-    });
-
-    await vi.waitFor(() => expect(onDuplicateKeyUpdate).toHaveBeenCalledOnce());
-    expect(settled).toBe(false);
-    expect(fakeDb.values).toHaveBeenCalledWith(
-      expect.objectContaining({
-        email: "owner@example.com",
-        whatsapp: "5511999990000",
-        consent: true,
-      })
-    );
-
-    resolveInsert();
-    await expect(resultPromise).resolves.toEqual({
-      success: true,
-      redirectUrl: "https://chat.whatsapp.com/Fbtxj8pSOa74rTPJlRAbEU",
-    });
+  it("não redireciona quando o banco não está configurado", async () => {
+    mockedAdmin.mockReturnValue(null);
+    const caller = appRouter.createCaller(ctx(null));
+    await expect(caller.leads.submit(validInput)).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
   });
 });
 
-describe("lead CSV export helpers", () => {
-  it("uses BOM/semicolon/CRLF and neutralizes formula-like values", () => {
+describe("leads.interest", () => {
+  it("cria e incrementa o contador diário", async () => {
+    const fake = createFakeSupabase();
+    mockedAdmin.mockReturnValue(fake.client);
+    const caller = appRouter.createCaller(ctx(null));
+    await caller.leads.interest({ challenge: "equipe" });
+    await caller.leads.interest({ challenge: "equipe" });
+    expect(fake.tables.bfia_lead_interests).toHaveLength(1);
+    expect(fake.tables.bfia_lead_interests[0]).toMatchObject({ challenge: "equipe", count: 2 });
+  });
+});
+
+describe("painel (dono)", () => {
+  it("lista com resumo e exporta CSV filtrado", async () => {
+    const now = new Date().toISOString();
+    const base = { consent: true, consent_version: "v1", consented_at: now, created_at: now, updated_at: now };
+    const fake = createFakeSupabase({
+      bfia_leads: [
+        { id: 1, name: "Ana", company: "Acme", role: "CEO", email: "ana@acme.com", whatsapp: "5511900000001", challenge: "equipe", ...base },
+        { id: 2, name: "Bruno", company: "acme", role: "CTO", email: "bruno@acme.com", whatsapp: "5511900000002", challenge: "processos", ...base },
+        { id: 3, name: "Carla", company: "Beta", role: "COO", email: "carla@beta.com", whatsapp: "5511900000003", challenge: null, ...base },
+      ],
+      bfia_lead_interests: [{ id: 1, challenge: "equipe", day: "2026-11-27", count: 4 }],
+    });
+    mockedAdmin.mockReturnValue(fake.client);
+    const caller = appRouter.createCaller(ctx(user()));
+    const list = await caller.leads.list({ page: 1, limit: 50 });
+    expect(list.total).toBe(3);
+    expect(list.rows[0].createdAt).toBeInstanceOf(Date);
+    expect(list.summary).toMatchObject({ totalLeads: 3, uniqueCompanies: 2, totalInterest: 4 });
+    expect(list.summary.challengeLeads.equipe).toBe(1);
+    const filtered = await caller.leads.list({ page: 1, limit: 50, search: "bruno" });
+    expect(filtered.rows.map(r => r.name)).toEqual(["Bruno"]);
+    const exported = await caller.leads.export({ challenge: "equipe" });
+    expect(exported.filename).toBe("black-friday-ia-2026-leads.csv");
+    expect(exported.csv).toContain("Ana");
+    expect(exported.csv).not.toContain("Bruno");
+  });
+});
+
+describe("CSV", () => {
+  it("usa BOM, ponto e vírgula, CRLF e neutraliza fórmulas", () => {
     const csv = buildLeadsCsv([
       {
         name: "=2+2\t",
@@ -175,10 +165,7 @@ describe("lead CSV export helpers", () => {
         createdAt: new Date("2026-11-04T12:00:00.000Z"),
       },
     ]);
-
-    expect(
-      csv.startsWith("\uFEFFNome;Empresa;Cargo;E-mail;WhatsApp;Desafio;Data")
-    ).toBe(true);
+    expect(csv.startsWith("\uFEFFNome;Empresa;Cargo;E-mail;WhatsApp;Desafio;Data")).toBe(true);
     expect(csv).toContain("'=2+2");
     expect(csv).toContain('"Empresa; teste"');
     expect(csv).toContain("\r\n");

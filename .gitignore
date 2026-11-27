@@ -109,8 +109,6 @@ temp/
 # Webdev artifacts (checkpoint zips, migrations, etc.)
 .webdev/
 
-# Manus version file (auto-generated, not part of source)
-client/public/__manus__/version.json
 
 # Public export: keep all local secrets and lead data out of Git.
 .env.*
@@ -122,3 +120,6 @@ client/public/__manus__/version.json
 *leads*.csv
 *leads*.json
 *dump*.sql
+
+# Vercel
+.vercel

@@ -1,5 +1,5 @@
-import { startLogin } from "@/const";
-import { useAuth } from "@/_core/hooks/useAuth";
+import { useAuth } from "@/hooks/useAuth";
+import { supabase } from "@/lib/supabase";
 import { trpc } from "@/lib/trpc";
 import {
   ArrowLeft,
@@ -14,7 +14,7 @@ import {
   Users,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import type { LeadChallenge } from "../../../drizzle/schema";
+import type { LeadChallenge } from "@shared/leads";
 import "../admin.css";
 
 const CHALLENGES: Array<{ value: LeadChallenge; label: string }> = [
@@ -100,13 +100,20 @@ function AdminMeta() {
 
 function AccessGate({
   authenticated,
+  configured,
   onLogin,
+  onLogout,
   loginError,
 }: {
   authenticated: boolean;
-  onLogin: () => void;
+  configured: boolean;
+  onLogin: (email: string, password: string) => Promise<void>;
+  onLogout: () => void;
   loginError: string | null;
 }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   return (
     <main className="admin-gate">
       <div className="admin-gate__glow" aria-hidden="true" />
@@ -119,17 +126,66 @@ function AccessGate({
         <p className="admin-gate__copy">
           {authenticated
             ? "Esta conta não tem permissão para consultar os contatos da campanha."
-            : "Entre com a conta Manus autorizada para acompanhar os contatos da campanha."}
+            : "Entre com o e-mail e a senha da conta autorizada para acompanhar os contatos da campanha."}
         </p>
-        {!authenticated && (
+        {!authenticated && configured && (
+          <form
+            className="admin-login-form"
+            onSubmit={async event => {
+              event.preventDefault();
+              setSubmitting(true);
+              try {
+                await onLogin(email, password);
+                setPassword("");
+              } finally {
+                setSubmitting(false);
+              }
+            }}
+          >
+            <label>
+              E-mail
+              <input
+                type="email"
+                autoComplete="username"
+                required
+                value={email}
+                onChange={event => setEmail(event.target.value)}
+              />
+            </label>
+            <label>
+              Senha
+              <input
+                type="password"
+                autoComplete="current-password"
+                required
+                value={password}
+                onChange={event => setPassword(event.target.value)}
+              />
+            </label>
+            <button
+              type="submit"
+              className="admin-button admin-button--primary"
+              disabled={submitting}
+            >
+              <LogIn size={17} aria-hidden="true" />
+              {submitting ? "Entrando…" : "Entrar"}
+            </button>
+          </form>
+        )}
+        {authenticated && (
           <button
             type="button"
-            className="admin-button admin-button--primary"
-            onClick={onLogin}
+            className="admin-button admin-button--quiet"
+            onClick={onLogout}
           >
-            <LogIn size={17} aria-hidden="true" />
-            Entrar com Manus
+            <LogOut size={17} aria-hidden="true" />
+            Sair
           </button>
+        )}
+        {!configured && (
+          <p className="admin-alert admin-alert--error">
+            O login do painel ainda não foi configurado neste ambiente.
+          </p>
         )}
         {loginError && (
           <p className="admin-alert admin-alert--error">{loginError}</p>
@@ -141,13 +197,18 @@ function AccessGate({
     </main>
   );
 }
-
 export default function Admin() {
-  const { user, loading: authLoading, logout } = useAuth();
+  const { user, loading: authLoading, signIn, logout } = useAuth();
+  const utils = trpc.useUtils();
   const accessQuery = trpc.leads.access.useQuery(undefined, {
     retry: false,
     refetchOnWindowFocus: false,
+    enabled: !authLoading,
   });
+  const userId = user?.id ?? null;
+  useEffect(() => {
+    void utils.leads.invalidate();
+  }, [userId, utils]);
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [challenge, setChallenge] = useState<LeadChallenge | "all">("all");
@@ -169,7 +230,8 @@ export default function Admin() {
   }, [search, challenge]);
 
   const authorized = accessQuery.data?.authorized === true;
-  const isCheckingAccess = authLoading || accessQuery.isLoading;
+  const isCheckingAccess =
+    authLoading || (accessQuery.isLoading && Boolean(user));
   const listInput = useMemo(
     () => ({
       search: search || undefined,
@@ -196,15 +258,14 @@ export default function Admin() {
     retry: false,
   });
 
-  const handleLogin = () => {
+  const handleLogin = async (email: string, password: string) => {
     setLoginError(null);
     try {
-      startLogin();
+      await signIn(email, password);
     } catch {
-      setLoginError("Não foi possível iniciar o login Manus. Tente novamente.");
+      setLoginError("E-mail ou senha incorretos. Confira e tente novamente.");
     }
   };
-
   const handleExport = async () => {
     setExportError(null);
     setDownload(null);
@@ -246,7 +307,9 @@ export default function Admin() {
         <AdminMeta />
         <AccessGate
           authenticated={Boolean(user)}
+          configured={Boolean(supabase)}
           onLogin={handleLogin}
+          onLogout={handleLogout}
           loginError={
             loginError ||
             (accessQuery.isError
