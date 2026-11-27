@@ -671,14 +671,39 @@ export async function databaseHealth() {
       if (key.startsWith("sb_secret_")) return "sb_secret";
       if (key.startsWith("sb_publishable_")) return "publishable (errada)";
       if (key.startsWith("eyJ")) return "jwt legado";
-      return "desconhecido";
+      if (/^["']/.test(key)) return "começa com aspas (remova as aspas)";
+      if (/^bearer\s/i.test(key)) return "começa com 'Bearer' (remova)";
+      if (/\s/.test(key)) return "contém espaço ou quebra de linha";
+      return `desconhecido (começa com "${key.slice(0, 3)}", ${key.length} caracteres)`;
+    })(),
+    urlFormat: (() => {
+      const raw = process.env.SUPABASE_URL?.trim() ?? "";
+      if (!raw) return "ausente";
+      try {
+        const url = new URL(raw);
+        if (url.protocol !== "https:") return "não começa com https://";
+        if (!/^[a-z0-9]{20}\.supabase\.co$/.test(url.hostname))
+          return `host inesperado: ${url.hostname}`;
+        if (url.pathname !== "/" && url.pathname !== "")
+          return `tem caminho extra (${url.pathname}); use só https://<ref>.supabase.co`;
+        return "ok";
+      } catch {
+        return "não é uma URL válida";
+      }
     })(),
     LEADS_ADMIN_USER_ID: Boolean(process.env.LEADS_ADMIN_USER_ID?.trim()),
   };
   if (!db) return { ok: false, config, leads: "sem configuração", interests: "sem configuração" };
   const check = async (table: string) => {
-    const { error } = await db.from(table).select("id", { count: "exact", head: true });
-    return error ? `erro ${error.code ?? ""} ${error.message ?? ""}`.trim() : "ok";
+    try {
+      const { error, status } = await db
+        .from(table)
+        .select("id", { count: "exact", head: true });
+      if (!error) return "ok";
+      return `erro HTTP ${status} ${error.code ?? ""} ${error.message ?? ""} ${error.hint ?? ""}`.trim();
+    } catch (cause) {
+      return `falha de conexão: ${cause instanceof Error ? cause.message : String(cause)}`;
+    }
   };
   const [leadsStatus, interestsStatus] = await Promise.all([
     check(LEADS_TABLE),
